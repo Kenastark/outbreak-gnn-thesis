@@ -1,0 +1,6 @@
+# Spatiotemporal GNN architecture config
+architecture: null          # e.g. 'gcn+gru', 'gat+tcn' — fill in once Objective 2 is scoped
+hidden_dim: 64
+num_layers: 2
+dropout: 0.2
+environmental_features: []  # list of feature names; empty = ablation baseline

@@ -1,0 +1,33 @@
+# Core
+numpy
+pandas
+scipy
+scikit-learn
+networkx
+pyyaml
+tqdm
+
+# Graph deep learning (pick the one you standardize on; PyG is assumed below)
+torch
+torch-geometric
+
+# Spatial / mobility data handling
+geopandas
+shapely
+
+# Visualization
+matplotlib
+seaborn
+plotly
+
+# Notebooks
+jupyterlab
+
+# Testing
+pytest
+
+# NOTE: torch / torch-geometric install commands are hardware-specific
+# (CPU vs CUDA version). Once you know your machine's setup, install those
+# two following the official instructions rather than a bare `pip install`:
+#   https://pytorch.org/get-started/locally/
+#   https://pytorch-geometric.readthedocs.io/en/latest/install/installation.html

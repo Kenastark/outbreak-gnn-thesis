@@ -1,0 +1,86 @@
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# --- Jupyter ---
+.ipynb_checkpoints/
+
+# --- OS ---
+.DS_Store
+Thumbs.db
+
+# --- IDE ---
+.vscode/
+.idea/
+
+# --- Data (raw/interim/processed are regenerable or too large for git) ---
+# This is where the COVID-19 dataset belongs (see data/README.md) — already ignored.
+data/raw/*
+data/interim/*
+data/processed/*
+!data/raw/.gitkeep
+!data/interim/.gitkeep
+!data/processed/.gitkeep
+
+# Belt-and-braces: ignore common large data file types anywhere under data/,
+# in case a large file ever lands somewhere other than raw/interim/processed
+# (e.g. data/external/). If you deliberately want one specific small file
+# tracked (e.g. a small FIPS lookup table), add an exception line like:
+#   !data/external/fips_lookup.csv
+data/**/*.csv
+data/**/*.tsv
+data/**/*.parquet
+data/**/*.json
+data/**/*.jsonl
+data/**/*.h5
+data/**/*.hdf5
+data/**/*.nc
+data/**/*.zip
+data/**/*.gz
+data/**/*.tar
+data/**/*.xlsx
+data/**/*.xls
+data/**/*.pkl
+data/**/*.pickle
+data/**/*.npy
+data/**/*.npz
+data/**/*.shp
+data/**/*.shx
+data/**/*.dbf
+data/**/*.prj
+data/**/*.geojson
+
+# --- docs/ is intentionally NOT ignored ---
+# The proposal, work plan, and thesis chapter drafts benefit from real git
+# history (being able to check out an earlier version of a chapter is the
+# whole point). These files are orders of magnitude smaller than the
+# dataset. If binary bloat becomes a real problem later (e.g. thesis
+# chapters with many large embedded images), migrate docs/*.docx to Git
+# LFS rather than gitignoring the folder outright:
+#   git lfs track "docs/**/*.docx"
+
+# --- Literature: keep the folder structure and metadata, not the PDFs ---
+# (avoids redistributing copyrighted/paywalled papers via a public repo)
+literature/**/*.pdf
+
+# --- Results: keep small figures/tables if you want, but not raw logs ---
+results/logs/*
+!results/logs/.gitkeep
+
+# --- Model checkpoints / large artifacts ---
+*.pt
+*.pth
+*.ckpt
+*.h5
+wandb/
+mlruns/
+
+# --- Experiment scratch outputs (keep configs, not run artifacts) ---
+experiments/*/outputs/
