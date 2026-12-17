@@ -1,8 +1,18 @@
+# # Data source + preprocessing config
+# resolution: county        # 'state' or 'county'
+# source: covid19_open_data # see docs/dataset_description/
+# date_range:
+#   start: null              # e.g. "2020-03-01"
+#   end: null
+# graph:
+#   edge_type: mobility       # 'geographic_adjacency' | 'distance_decay' | 'mobility'
+
 # Data source + preprocessing config
 resolution: county        # 'state' or 'county'
 source: covid19_open_data # see docs/dataset_description/
 date_range:
-  start: null              # e.g. "2020-03-01"
-  end: null
+  start: "2020-03-01"
+  end: "2021-12-31"
 graph:
-  edge_type: mobility       # 'geographic_adjacency' | 'distance_decay' | 'mobility'
+  edge_type: geographic_adjacency   # static: same edges every day
+  adjacency_file: data/external/county_adjacency2010.txt
