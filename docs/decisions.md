@@ -20,3 +20,22 @@
 - Mobility-weighted edges may be run later as an optional ablation (static vs mobility-weighted).
 - Thesis wording: "spatiotemporal GNN on a static county adjacency graph", not "dynamic graph".
 - Closes open item 2 from the 1 Dec review.
+
+
+## D-002: Data sources, features and cleaning rules (17 Dec 2026)
+
+**Nodes:** counties in the 50 states + DC that have case data and appear in the 2010 adjacency file
+(FIPS renames 02270 -> 02158 and 46113 -> 46102 applied). Territories, city keys (SFO, ATL, NYC)
+and 4 Alaska counties without case data are excluded.
+
+**Kept:** cases and deaths (epidemiology); population, share aged 60+, density from population / area
+(demographics, geography); life expectancy (health); mobility workplaces, retail and recreation,
+residential; average temperature, relative humidity, dew point (weather); share fully vaccinated;
+state stringency index (Oxford).
+
+**Dropped:** economy, worldbank, emergency declarations (ends 1 Jul 2020), hospitalizations (state
+level), search trends (sparse, no clear lead), by age, by sex, vaccination search (5 states),
+vaccination access (snapshot), aggregated (no county rows); tested and recovered (empty at county level);
+transit, parks and grocery mobility; snowfall, rainfall, min/max temperature.
+
+**Cleaning:** see the docstring of scripts/panel/10_clean_panel.py.
