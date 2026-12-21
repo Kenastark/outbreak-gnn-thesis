@@ -1,0 +1,155 @@
+"""Step 10: clean the joined county x day table, following the EDA takeaways (docs/decisions.md, D-002).
+
+Inputs  data/interim/panel_joined.parquet, nodes.csv, edges.csv   (from step 9)
+Outputs data/processed/panel_clean.parquet   one row per county per day, model-ready
+        data/processed/nodes_clean.csv       one row per county, static features
+        data/processed/edges.csv             county pairs that share a border
+
+Cleaning rules
+  Cases and deaths  rebuilt from the cumulative totals: missing days carry the last total forward,
+                    totals never go down (a later correction lowers the earlier days), daily counts
+                    are the day-to-day difference. Backlog spikes (>= 100 and > 10x the previous
+                    14-day median, which also catches weekly reporting) are spread evenly over the
+                    7 days ending on the spike. A 7-day trailing average then removes the weekday
+                    pattern. Target: cases per 100k (7-day average), fixed population.
+  Mobility          workplaces, retail and recreation, residential. County gaps filled with the
+                    state value for the same day, then the county's own neighbouring days; 0
+                    (= baseline) before 15 Feb 2020. 7-day trailing average.
+  Weather           average temperature, relative humidity, dew point. Short gaps interpolated,
+                    other gaps filled with the median of the state's counties that day.
+  Vaccination       share of the population fully vaccinated. County data starts 26 Apr 2021, so
+                    earlier days use the state share scaled to the county; counties with no or
+                    near-zero data use the state share. Totals never go down; capped at 1.
+  Policy            state stringency index (Oxford), carried forward.
+  Static            population, log density (population / area), share aged 60+, life expectancy
+                    (missing counties get the state value). Missing coordinates are the mean of
+                    the county's neighbours (used for maps only).
+"""
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+PROJECT = Path("/Users/ikenna/Documents/THESIS/outbreak-gnn-thesis")
+INTERIM = PROJECT / "data" / "interim"
+OUT = PROJECT / "data" / "processed"
+
+SPIKE_MULT, SPIKE_MIN, SPREAD_DAYS = 10, 100, 7
+VAX_START = pd.Timestamp("2020-12-14")      # first U.S. vaccinations
+MOBILITY_START = pd.Timestamp("2020-02-15")  # Google baseline period ends here
+
+panel = pd.read_parquet(INTERIM / "panel_joined.parquet").sort_values(["location_key", "date"]).reset_index(drop=True)
+nodes = pd.read_csv(INTERIM / "nodes.csv", dtype={"location_key": str, "fips": str, "state": str})
+nodes = nodes[nodes["keep"]].copy()
+edges = pd.read_csv(INTERIM / "edges.csv", dtype=str)
+key = panel["location_key"]
+by_county = panel.groupby("location_key")
+print(f"cleaning {len(panel):,} rows for {key.nunique():,} counties")
+
+
+def per_county(series, func):
+    """Apply func to each county's series (rows are sorted by county, then date)."""
+    return series.groupby(key).transform(func)
+
+
+def spread_spikes(values, flags):
+    """Replace each spike day and the days before it with their average (totals are kept)."""
+    v = values.copy()
+    for t in np.flatnonzero(flags):
+        lo = max(0, t - SPREAD_DAYS + 1)
+        v[lo:t + 1] = v[lo:t + 1].sum() / (t + 1 - lo)
+    return v
+
+
+starts = np.flatnonzero(np.r_[True, key.to_numpy()[1:] != key.to_numpy()[:-1]])
+bounds = list(zip(starts, np.r_[starts[1:], len(panel)]))
+
+# ---- static features --------------------------------------------------------------------
+nodes["log_density"] = np.log10(nodes["population"] / nodes["area_sq_km"])
+nodes["share_60_plus"] = nodes["share_60_plus"].fillna(nodes.groupby("state")["share_60_plus"].transform("mean"))
+nodes["life_expectancy"] = (nodes["life_expectancy"].fillna(nodes["life_expectancy_state"])
+                            .fillna(nodes.groupby("state")["life_expectancy"].transform("mean")))
+for col in ["latitude", "longitude"]:
+    lookup = nodes.set_index("fips")[col]
+    neighbour_mean = edges.assign(v=edges["target_fips"].map(lookup)).groupby("source_fips")["v"].mean()
+    nodes[col] = nodes[col].fillna(nodes["fips"].map(neighbour_mean))
+POP = nodes.set_index("location_key")["population"]
+STATE_POP = nodes.groupby("state_key")["state_population"].first()
+pop = key.map(POP)
+
+# ---- cases and deaths ---------------------------------------------------------------------
+for name in ["confirmed", "deceased"]:
+    cum = per_county(panel[f"cumulative_{name}"], lambda s: s.ffill().fillna(0))
+    cum = per_county(cum, lambda s: s[::-1].cummin()[::-1])          # totals never go down
+    daily = (cum - per_county(cum, lambda s: s.shift(1))).fillna(cum).clip(lower=0)
+
+    base = per_county(daily, lambda s: s.shift(1).rolling(14, min_periods=7).median())
+    spike = (daily >= SPIKE_MIN) & (daily > SPIKE_MULT * base.clip(lower=1))
+    values, flags = np.array(daily, dtype=float), np.array(spike, dtype=bool)   # copies we can edit
+    for a, b in bounds:
+        values[a:b] = spread_spikes(values[a:b], flags[a:b])
+
+    panel[f"new_{name}_clean"] = values
+    panel[f"new_{name}_7d"] = per_county(panel[f"new_{name}_clean"], lambda s: s.rolling(7, min_periods=1).mean())
+    panel[f"{name}_spike"] = spike
+    no_data = per_county(panel[f"cumulative_{name}"], lambda s: s.isna().all())
+    panel.loc[no_data, [f"new_{name}_clean", f"new_{name}_7d"]] = np.nan   # never reported: keep missing
+    print(f"{name}: {spike.sum():,} spike days spread over {SPREAD_DAYS} days")
+
+panel["cases_per_100k_7d"] = panel["new_confirmed_7d"] / pop * 1e5
+
+# ---- mobility -----------------------------------------------------------------------------
+MOB = [c for c in panel.columns if c.startswith("mobility_") and not c.endswith("_state")]
+before = panel["date"] < MOBILITY_START
+panel["mobility_from_state"] = False
+for col in MOB:
+    raw = panel[col]
+    filled = raw.fillna(panel[f"{col}_state"])
+    panel["mobility_from_state"] |= raw.isna() & filled.notna()
+    filled = filled.mask(before & filled.isna(), 0)                               # baseline period = 0
+    filled = per_county(filled, lambda s: s.interpolate(limit_area="inside").ffill())
+    panel[col] = per_county(filled.fillna(0), lambda s: s.rolling(7, min_periods=1).mean())
+print(f"mobility: {panel['mobility_from_state'].mean():.1%} of county-days use a state value")
+
+# ---- weather ------------------------------------------------------------------------------
+WX = ["average_temperature_celsius", "relative_humidity", "dew_point"]
+for col in [c for c in WX if c in panel]:
+    filled = per_county(panel[col], lambda s: s.interpolate(limit=7, limit_area="inside"))
+    state_median = filled.groupby([panel["state_key"], panel["date"]]).transform("median")
+    panel[col] = filled.fillna(state_median)
+    print(f"{col}: {panel[col].isna().mean():.2%} still missing")
+
+# ---- vaccination --------------------------------------------------------------------------
+VAX = "cumulative_persons_fully_vaccinated"
+state_pop = panel["state_key"].map(STATE_POP)
+county_share = (per_county(panel[VAX], lambda s: s.cummax()) / pop).clip(0, 1)
+county_share = per_county(county_share, lambda s: s.ffill())                     # gaps after the first report
+state_share = (per_county(panel[f"{VAX}_state"], lambda s: s.cummax().ffill()) / state_pop).clip(0, 1).fillna(0)
+
+started = per_county(county_share, lambda s: s.notna().cummax())                 # True from the first county report
+first_day = started & ~per_county(started, lambda s: s.shift(1, fill_value=False))
+ratio = (county_share / state_share.replace(0, np.nan)).where(first_day)
+ratio = per_county(ratio, lambda s: s.ffill().bfill()).clip(0.2, 3).fillna(1)     # county vs state on its first day
+
+share = county_share.where(started, state_share * ratio)                         # before county data: scaled state share
+no_data = per_county(county_share.fillna(0), lambda s: s.max()) < 0.01            # never reported or stuck near 0
+share = share.where(~no_data, state_share)
+share = share.where(panel["date"] >= VAX_START, 0).clip(0, 1)
+panel["share_fully_vaccinated"] = share
+panel["vax_from_state"] = (no_data | ~started) & (panel["date"] >= VAX_START)
+print(f"vaccination: {no_data.groupby(key).first().sum()} counties use the state share throughout")
+
+# ---- policy -------------------------------------------------------------------------------
+panel["stringency_index"] = per_county(panel["stringency_index_state"], lambda s: s.ffill()).fillna(0)
+
+# ---- save ---------------------------------------------------------------------------------
+keep_cols = (["location_key", "state_key", "date",
+              "new_confirmed", "new_confirmed_clean", "new_confirmed_7d", "cases_per_100k_7d", "confirmed_spike",
+              "new_deceased_clean", "new_deceased_7d", "deceased_spike"]
+             + MOB + ["mobility_from_state"] + [c for c in WX if c in panel]
+             + ["share_fully_vaccinated", "vax_from_state", "stringency_index"])
+panel[keep_cols].rename(columns={"new_confirmed": "new_confirmed_raw"}).to_parquet(OUT / "panel_clean.parquet", index=False)
+nodes[["location_key", "fips", "state", "state_key", "county_name", "state_name", "population", "log_density",
+       "share_60_plus", "life_expectancy", "latitude", "longitude", "area_sq_km"]].to_csv(OUT / "nodes_clean.csv", index=False)
+edges.to_csv(OUT / "edges.csv", index=False)
+print(f"saved panel_clean.parquet ({len(panel):,} rows), nodes_clean.csv ({len(nodes):,} counties), edges.csv ({len(edges):,} edges)")
