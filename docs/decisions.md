@@ -39,3 +39,4 @@ vaccination access (snapshot), aggregated (no county rows); tested and recovered
 transit, parks and grocery mobility; snowfall, rainfall, min/max temperature.
 
 **Cleaning:** see the docstring of scripts/panel/10_clean_panel.py.
+Reporting gaps: a report that ends 7 to 90 zero days (after the county's first case) and is at least one case per zero day is spread over the gap; flagged as confirmed_gap_filled.
