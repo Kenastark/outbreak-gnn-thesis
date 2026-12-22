@@ -22,7 +22,7 @@
 - Closes open item 2 from the 1 Dec review.
 
 
-## D-002: Data sources, features and cleaning rules (17 Dec 2026)
+## D-002: Data sources, features and cleaning rules (17 Dec 2026, updated 22 Dec 2026)
 
 **Nodes:** counties in the 50 states + DC that have case data and appear in the 2010 adjacency file
 (FIPS renames 02270 -> 02158 and 46113 -> 46102 applied). Territories, city keys (SFO, ATL, NYC)
