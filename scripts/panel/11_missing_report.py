@@ -47,8 +47,11 @@ print(static.isna().mean().mul(100).round(2).to_string(), "\n")
 
 # 3. how much was imputed or spread
 flags = [c for c in after.columns if after[c].dtype == bool]
-imputed = after[flags].mean().mul(100).round(2).rename("pct_of_county_days")
+shares = after[flags].copy()
+if "target_ok" in shares:
+    shares["excluded_from_target"] = ~shares.pop("target_ok")   # report the share left out, not kept
+imputed = shares.mean().mul(100).round(2).rename("pct_of_county_days")
 imputed.to_csv(TABLES / "imputed_share.csv")
-print("Share of county-days filled from state values or flagged as spikes:")
+print("Share of county-days that were filled, spread, imputed or excluded from the target:")
 print(imputed.to_string())
 print(f"\ntables saved to {TABLES}")

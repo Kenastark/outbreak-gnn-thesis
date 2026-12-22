@@ -10,7 +10,12 @@ Cleaning rules
                     totals never go down (a later correction lowers the earlier days), daily counts
                     are the day-to-day difference. Reporting gaps (7 to 90 zero days after the county's
                     first case, ended by a report of at least one case per zero day) are filled by
-                    spreading that catch-up report over the gap. Backlog spikes (>= 100 and > 10x the previous
+                    spreading that catch-up report over the gap. Reporting outages (14+ zero days
+                    where the state's rate predicts 20+ cases) are treated as missing: a catch-up
+                    report (25%+ of the expected cases) is spread over the outage following the
+                    state's curve; otherwise the outage is filled with the expected cases and flagged
+                    `confirmed_imputed`, and `target_ok` is False for those days and the 6 after
+                    (leave them out of the training loss and evaluation). Backlog spikes (>= 100 and > 10x the previous
                     14-day median, which also catches weekly reporting) are spread evenly over the
                     7 days ending on the spike. A 7-day trailing average then removes the weekday
                     pattern. Target: cases per 100k (7-day average), fixed population.
@@ -38,6 +43,8 @@ OUT = PROJECT / "data" / "processed"
 
 SPIKE_MULT, SPIKE_MIN, SPREAD_DAYS = 10, 100, 7
 GAP_MIN_DAYS, GAP_MAX_DAYS = 7, 90         # reporting gaps: zero runs of 7 to 90 days
+OUTAGE_MIN_DAYS, OUTAGE_MIN_EXPECTED = 14, 20   # outages: 14+ zero days where the state's rate predicts 20+ cases
+OUTAGE_CATCHUP_SHARE = 0.25                  # a report this share of the expected cases is a catch-up
 VAX_START = pd.Timestamp("2020-12-14")      # first U.S. vaccinations
 MOBILITY_START = pd.Timestamp("2020-02-15")  # Google baseline period ends here
 
@@ -83,6 +90,64 @@ def spread_gaps(values):
     return v, filled
 
 
+def zero_runs(values):
+    """(start, stop) of each run of zero days after the county's first case; stop is exclusive."""
+    runs, seen_case, start = [], False, None
+    for t, v in enumerate(values):
+        if v == 0:
+            if seen_case and start is None:
+                start = t
+        else:
+            if start is not None:
+                runs.append((start, t))
+            seen_case, start = True, None
+    if start is not None:
+        runs.append((start, len(values)))
+    return runs
+
+
+def state_rate(daily, use):
+    """Cases per person per day in each state on each day, from the counties where `use` is True."""
+    g = [panel["state_key"], panel["date"]]
+    cases = daily.where(use, 0).groupby(g).transform("sum")
+    people = pop.where(use, 0).groupby(g).transform("sum")
+    return (cases / people.replace(0, np.nan)).fillna(0)
+
+
+def fix_outages(daily):
+    """Zero runs that the state's case rate makes implausible are reporting outages, not zero cases.
+    A run of OUTAGE_MIN_DAYS+ zero days counts as an outage when, at the state's rate, the county
+    should have had OUTAGE_MIN_EXPECTED+ cases. If the report that ends it is a catch-up (at least
+    OUTAGE_CATCHUP_SHARE of the expected cases), that report is spread over the outage following the
+    state's daily curve (totals kept). Otherwise the cases were never reported: the outage is filled
+    with the expected cases (state rate from counties that were reporting, times the county's population)."""
+    values = np.array(daily, dtype=float)
+    expected = np.array(state_rate(daily, pd.Series(True, index=panel.index)) * pop)
+    outage = np.zeros(len(values), dtype=bool)
+    found = []
+    for a, b in bounds:
+        for s0, s1 in zero_runs(values[a:b]):
+            if s1 - s0 >= OUTAGE_MIN_DAYS and expected[a + s0:a + s1].sum() >= OUTAGE_MIN_EXPECTED:
+                outage[a + s0:a + s1] = True
+                found.append((a + s0, a + s1, b))
+    # second pass: state rate from the counties that were reporting that day
+    expected = np.array(state_rate(daily, pd.Series(~outage, index=panel.index)) * pop)
+    spread, imputed = np.zeros(len(values), dtype=bool), np.zeros(len(values), dtype=bool)
+    for s0, s1, b in found:
+        exp_run = expected[s0:s1].sum()
+        if s1 < b and values[s1] >= OUTAGE_CATCHUP_SHARE * exp_run:
+            w = expected[s0:s1 + 1]
+            w = w / w.sum() if w.sum() > 0 else np.full(len(w), 1 / len(w))
+            values[s0:s1 + 1] = values[s1] * w
+            spread[s0:s1 + 1] = True
+        else:
+            values[s0:s1] = expected[s0:s1]
+            imputed[s0:s1] = True
+    print(f"outages: {len(found):,} runs in {len(set(key.to_numpy()[[f[0] for f in found]])):,} counties | "
+          f"catch-up spread: {spread.mean():.2%} of county-days | imputed from the state rate: {imputed.mean():.2%}")
+    return pd.Series(values, index=panel.index), spread, imputed
+
+
 starts = np.flatnonzero(np.r_[True, key.to_numpy()[1:] != key.to_numpy()[:-1]])
 bounds = list(zip(starts, np.r_[starts[1:], len(panel)]))
 
@@ -110,6 +175,10 @@ for name in ["confirmed", "deceased"]:
         gap_values[a:b], gap_flags[a:b] = spread_gaps(gap_values[a:b])
     daily = pd.Series(gap_values, index=panel.index)
     panel[f"{name}_gap_filled"] = gap_flags
+    if name == "confirmed":
+        daily, out_spread, out_imputed = fix_outages(daily)
+        panel["confirmed_gap_filled"] |= out_spread
+        panel["confirmed_imputed"] = out_imputed
     n_gaps = int((np.diff(gap_flags.astype(int), prepend=0) == 1).sum())
     print(f"{name}: {n_gaps:,} catch-up reports spread over their reporting gaps "
           f"({gap_flags.mean():.2%} of county-days)")
@@ -128,6 +197,10 @@ for name in ["confirmed", "deceased"]:
     print(f"{name}: {spike.sum():,} spike days spread over {SPREAD_DAYS} days")
 
 panel["cases_per_100k_7d"] = panel["new_confirmed_7d"] / pop * 1e5
+# days whose case count is reconstructed rather than reported: use as model input, but leave out of
+# the training loss and the evaluation (the 7-day window around them is affected too)
+panel["target_ok"] = ~per_county(panel["confirmed_imputed"].astype(float),
+                                 lambda s: s.rolling(7, min_periods=1).max()).astype(bool)
 
 # ---- mobility -----------------------------------------------------------------------------
 MOB = [c for c in panel.columns if c.startswith("mobility_") and not c.endswith("_state")]
@@ -176,7 +249,7 @@ panel["stringency_index"] = per_county(panel["stringency_index_state"], lambda s
 # ---- save ---------------------------------------------------------------------------------
 keep_cols = (["location_key", "state_key", "date",
               "new_confirmed", "new_confirmed_clean", "new_confirmed_7d", "cases_per_100k_7d", "confirmed_spike",
-              "confirmed_gap_filled", "new_deceased_clean", "new_deceased_7d", "deceased_spike", "deceased_gap_filled"]
+              "confirmed_gap_filled", "confirmed_imputed", "target_ok", "new_deceased_clean", "new_deceased_7d", "deceased_spike", "deceased_gap_filled"]
              + MOB + ["mobility_from_state"] + [c for c in WX if c in panel]
              + ["share_fully_vaccinated", "vax_from_state", "stringency_index"])
 panel[keep_cols].rename(columns={"new_confirmed": "new_confirmed_raw"}).to_parquet(OUT / "panel_clean.parquet", index=False)
