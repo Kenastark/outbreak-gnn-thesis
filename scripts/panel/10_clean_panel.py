@@ -8,17 +8,27 @@ Outputs data/processed/panel_clean.parquet   one row per county per day, model-r
 Cleaning rules
   Cases and deaths  rebuilt from the cumulative totals: missing days carry the last total forward,
                     totals never go down (a later correction lowers the earlier days), daily counts
-                    are the day-to-day difference. Reporting gaps (7 to 90 zero days after the county's
-                    first case, ended by a report of at least one case per zero day) are filled by
-                    spreading that catch-up report over the gap. Reporting outages (14+ zero days
-                    where the state's rate predicts 20+ cases) are treated as missing: a catch-up
-                    report (25%+ of the expected cases) is spread over the outage following the
-                    state's curve; otherwise the outage is filled with the expected cases and flagged
-                    `confirmed_imputed`, and `target_ok` is False for those days and the 6 after
-                    (leave them out of the training loss and evaluation). Backlog spikes (>= 100 and > 10x the previous
-                    14-day median, which also catches weekly reporting) are spread evenly over the
-                    7 days ending on the spike. A 7-day trailing average then removes the weekday
-                    pattern. Target: cases per 100k (7-day average), fixed population.
+                    are the day-to-day difference.
+                    Reporting spells: 7+ days in a row with no new cases reported, after the
+                    county's first case. Expected cases in a spell = the state's daily rate (from
+                    county-days outside spells and their 28-day aftermath; centred 7-day average; the
+                    national rate if under 10% of the state's people count) x county population x a
+                    county factor (the county's cases vs its state-rate expectation over the 28 days
+                    before the spell, shrunk toward 1 with 5 pseudo-cases, limited to 0.25 to 4).
+                    A spell with under 5 expected cases (zero cases then has a 1%+ chance) is left as
+                    real zeros. Any other spell is a reporting failure, rebuilt from the late reports:
+                    the cases reported above expectation in the 28 days after the spell are taken back
+                    from those days (up to the expected spell total) and spread over the spell
+                    following the state's curve, so nothing is counted twice. If 75%+ of the expected
+                    cases came back late, the spell is a delay: only the late reports are used, nothing
+                    is added, and it is flagged `confirmed_gap_filled`. Otherwise the spell is filled up
+                    to the expected cases and flagged `confirmed_imputed` (partly or never reported).
+                    `target_ok` is False on every day whose count was changed and the 6 days after
+                    (leave them out of the training loss and the evaluation; they remain model inputs).
+                    Backlog spikes (>= 100 and > 10x the previous 14-day median, which also catches
+                    weekly reporting) are spread evenly over the 7 days ending on the spike. A 7-day
+                    trailing average then removes the weekday pattern. Target: cases per 100k (7-day
+                    average), fixed population.
   Mobility          workplaces, retail and recreation, residential. County gaps filled with the
                     state value for the same day, then the county's own neighbouring days; 0
                     (= baseline) before 15 Feb 2020. 7-day trailing average.
@@ -42,9 +52,13 @@ INTERIM = PROJECT / "data" / "interim"
 OUT = PROJECT / "data" / "processed"
 
 SPIKE_MULT, SPIKE_MIN, SPREAD_DAYS = 10, 100, 7
-GAP_MIN_DAYS, GAP_MAX_DAYS = 7, 90         # reporting gaps: zero runs of 7 to 90 days
-OUTAGE_MIN_DAYS, OUTAGE_MIN_EXPECTED = 14, 20   # outages: 14+ zero days where the state's rate predicts 20+ cases
-OUTAGE_CATCHUP_SHARE = 0.25                  # a report this share of the expected cases is a catch-up
+SPELL_MIN_DAYS = 7              # a spell: 7+ days in a row with no new cases reported, after the first case
+SPELL_MIN_EXPECTED = 5          # 5+ expected cases: a spell of zeros has under a 1% chance (Poisson)
+FACTOR_DAYS, FACTOR_PRIOR = 28, 5   # county vs state factor: 28 days before the spell, shrunk with 5 cases
+FACTOR_MIN, FACTOR_MAX = 0.25, 4
+CATCHUP_DAYS = 28               # late reports are looked for in the 28 days after a spell
+DELAYED_SHARE = 0.75            # 75%+ of the expected cases came back late: the spell was a delay
+MIN_REPORTING_SHARE = 0.10      # under 10% of a state's people reporting that day: use the national rate
 VAX_START = pd.Timestamp("2020-12-14")      # first U.S. vaccinations
 MOBILITY_START = pd.Timestamp("2020-02-15")  # Google baseline period ends here
 
@@ -71,81 +85,98 @@ def spread_spikes(values, flags):
     return v
 
 
-def spread_gaps(values):
-    """A report that ends a run of zero days is a catch-up when the county already had cases before the
-    run, the run is at least GAP_MIN_DAYS long, and the report is at least one case per zero day. The
-    report is spread evenly over the zero days and the report day (totals are kept). Zeros before a
-    county's first case, and short quiet spells ended by a small report, are left as real zeros."""
-    v, filled = values.copy(), np.zeros(len(values), dtype=bool)
-    seen_case, run = False, 0
-    for t in range(len(v)):
-        if v[t] == 0:
-            run += seen_case
-            continue
-        if seen_case and run >= GAP_MIN_DAYS and v[t] >= run:
-            k = min(run, GAP_MAX_DAYS)
-            v[t - k:t + 1] = v[t] / (k + 1)
-            filled[t - k:t + 1] = True
-        seen_case, run = True, 0
-    return v, filled
-
-
-def zero_runs(values):
-    """(start, stop) of each run of zero days after the county's first case; stop is exclusive."""
-    runs, seen_case, start = [], False, None
-    for t, v in enumerate(values):
-        if v == 0:
-            if seen_case and start is None:
+def find_spells(daily, no_report):
+    """(start, stop) of each run of SPELL_MIN_DAYS+ no-report days after the county's first case (stop exclusive).
+    A no-report day has a rebuilt count of 0 and no positive raw report, so zeros created by a correction
+    lowering earlier totals are not mistaken for a spell."""
+    spells, seen_case, start = [], False, None
+    for t in range(len(daily)):
+        if seen_case and no_report[t]:
+            if start is None:
                 start = t
-        else:
-            if start is not None:
-                runs.append((start, t))
-            seen_case, start = True, None
-    if start is not None:
-        runs.append((start, len(values)))
-    return runs
+            continue
+        if start is not None and t - start >= SPELL_MIN_DAYS:
+            spells.append((start, t))
+        start = None
+        seen_case = seen_case or daily[t] > 0
+    if start is not None and len(daily) - start >= SPELL_MIN_DAYS:
+        spells.append((start, len(daily)))
+    return spells
 
 
-def state_rate(daily, use):
-    """Cases per person per day in each state on each day, from the counties where `use` is True."""
-    g = [panel["state_key"], panel["date"]]
-    cases = daily.where(use, 0).groupby(g).transform("sum")
-    people = pop.where(use, 0).groupby(g).transform("sum")
-    return (cases / people.replace(0, np.nan)).fillna(0)
+def daily_rate(values, use):
+    """Cases per person per day for each county's state (national rate where too few people were
+    reporting), from the county-days where `use` is True, as a centred 7-day average."""
+    frame = pd.DataFrame({"state": panel["state_key"].to_numpy(), "date": panel["date"].to_numpy(),
+                          "cases": np.where(use, values, 0.0), "people": np.where(use, pop_values, 0.0),
+                          "all_people": pop_values})
+    smooth = lambda s: s.rolling(7, center=True, min_periods=1).mean()
+    st = frame.groupby(["state", "date"])[["cases", "people", "all_people"]].sum()
+    nat = frame.groupby("date")[["cases", "people"]].sum()
+    nat_rate = smooth(nat["cases"] / nat["people"].replace(0, np.nan)).fillna(0)
+    st_rate = st["cases"] / st["people"].replace(0, np.nan)
+    too_few = st["people"] < MIN_REPORTING_SHARE * st["all_people"]
+    st_rate = st_rate.where(~too_few, nat_rate.reindex(st.index.get_level_values("date")).to_numpy())
+    st_rate = st_rate.fillna(0).groupby(level="state").transform(smooth)
+    return st_rate.reindex(pd.MultiIndex.from_arrays([panel["state_key"], panel["date"]])).to_numpy()
 
 
-def fix_outages(daily):
-    """Zero runs that the state's case rate makes implausible are reporting outages, not zero cases.
-    A run of OUTAGE_MIN_DAYS+ zero days counts as an outage when, at the state's rate, the county
-    should have had OUTAGE_MIN_EXPECTED+ cases. If the report that ends it is a catch-up (at least
-    OUTAGE_CATCHUP_SHARE of the expected cases), that report is spread over the outage following the
-    state's daily curve (totals kept). Otherwise the cases were never reported: the outage is filled
-    with the expected cases (state rate from counties that were reporting, times the county's population)."""
+def fix_spells(daily, raw_new, name):
+    """Apply the reporting-spell rule (see the docstring at the top). Returns the new daily counts and
+    three flags: delayed spell days, imputed spell days, and every day whose count was changed."""
     values = np.array(daily, dtype=float)
-    expected = np.array(state_rate(daily, pd.Series(True, index=panel.index)) * pop)
-    outage = np.zeros(len(values), dtype=bool)
-    found = []
+    raw = np.array(raw_new, dtype=float)
+    no_report = (values == 0) & ~(raw > 0)
+    spells = []
     for a, b in bounds:
-        for s0, s1 in zero_runs(values[a:b]):
-            if s1 - s0 >= OUTAGE_MIN_DAYS and expected[a + s0:a + s1].sum() >= OUTAGE_MIN_EXPECTED:
-                outage[a + s0:a + s1] = True
-                found.append((a + s0, a + s1, b))
-    # second pass: state rate from the counties that were reporting that day
-    expected = np.array(state_rate(daily, pd.Series(~outage, index=panel.index)) * pop)
-    spread, imputed = np.zeros(len(values), dtype=bool), np.zeros(len(values), dtype=bool)
-    for s0, s1, b in found:
-        exp_run = expected[s0:s1].sum()
-        if s1 < b and values[s1] >= OUTAGE_CATCHUP_SHARE * exp_run:
-            w = expected[s0:s1 + 1]
-            w = w / w.sum() if w.sum() > 0 else np.full(len(w), 1 / len(w))
-            values[s0:s1 + 1] = values[s1] * w
-            spread[s0:s1 + 1] = True
-        else:
-            values[s0:s1] = expected[s0:s1]
+        spells += [(a + s0, a + s1, a, b) for s0, s1 in find_spells(values[a:b], no_report[a:b])]
+    next_start = {}
+    for (s0, s1, a, b), nxt in zip(spells, spells[1:] + [(None, None, None, None)]):
+        next_start[s0] = nxt[0] if nxt[2] == a else b             # the next spell of the same county, or its end
+    # the state's rate comes from county-days that are neither in a spell nor in the 28 days after one
+    # (late reports there would inflate the rate, for example when a whole state restarts at once)
+    skip = np.zeros(len(values), dtype=bool)
+    for s0, s1, a, b in spells:
+        skip[s0:min(s1 + CATCHUP_DAYS, next_start[s0])] = True
+    expected = daily_rate(values, ~skip) * pop_values             # cases expected per county-day at the state's rate
+
+    delayed, imputed, changed = (np.zeros(len(values), dtype=bool) for _ in range(3))
+    counts = {"delayed": 0, "partly": 0, "lost": 0}
+    moved_total = lost_total = 0.0
+    for s0, s1, a, b in spells:
+        # county factor: all the county's cases in the 28 days before the spell (earlier spells already
+        # rebuilt) against the state-rate expectation for the same days, shrunk toward 1
+        lo = max(a, s0 - FACTOR_DAYS)
+        factor = (values[lo:s0].sum() + FACTOR_PRIOR) / (expected[lo:s0].sum() + FACTOR_PRIOR)
+        factor = min(max(factor, FACTOR_MIN), FACTOR_MAX)
+        exp_spell = factor * expected[s0:s1]
+        missed = exp_spell.sum()
+        if missed < SPELL_MIN_EXPECTED:
+            continue                                              # plausible quiet spell: real zeros
+        p1 = min(s1 + CATCHUP_DAYS, next_start[s0])
+        excess = values[s1:p1] - factor * expected[s1:p1]
+        positive = np.clip(excess, 0, None)
+        moved = min(max(excess.sum(), 0.0), missed)
+        if moved > 0 and positive.sum() > 0:
+            values[s1:p1] -= moved * positive / positive.sum()   # late reports go back into the spell
+            changed[s1:p1] |= positive > 0
+        share = moved / missed
+        if share >= DELAYED_SHARE:                                # delayed: trust the late reports, add nothing
+            values[s0:s1] = moved * exp_spell / missed
+            delayed[s0:s1] = True
+        else:                                                     # partly or never reported: fill to the expected cases
+            values[s0:s1] = exp_spell
             imputed[s0:s1] = True
-    print(f"outages: {len(found):,} runs in {len(set(key.to_numpy()[[f[0] for f in found]])):,} counties | "
-          f"catch-up spread: {spread.mean():.2%} of county-days | imputed from the state rate: {imputed.mean():.2%}")
-    return pd.Series(values, index=panel.index), spread, imputed
+            lost_total += missed - moved
+        changed[s0:s1] = True
+        counts["delayed" if share >= DELAYED_SHARE else "partly" if share >= 0.25 else "lost"] += 1
+        moved_total += moved
+    total = values.sum()
+    print(f"{name}: {len(spells):,} spells of {SPELL_MIN_DAYS}+ no-report days | reporting failures: "
+          f"{sum(counts.values()):,} (delayed {counts['delayed']:,}, partly {counts['partly']:,}, lost {counts['lost']:,})")
+    print(f"{name}: cases moved back from late reports {moved_total:,.0f} | imputed {lost_total:,.0f} "
+          f"({lost_total / max(total, 1):.2%} of all cases) | county-days changed {changed.mean():.2%}")
+    return pd.Series(values, index=panel.index), delayed, imputed, changed
 
 
 starts = np.flatnonzero(np.r_[True, key.to_numpy()[1:] != key.to_numpy()[:-1]])
@@ -163,6 +194,7 @@ for col in ["latitude", "longitude"]:
 POP = nodes.set_index("location_key")["population"]
 STATE_POP = nodes.groupby("state_key")["state_population"].first()
 pop = key.map(POP)
+pop_values = pop.to_numpy(dtype=float)
 
 # ---- cases and deaths ---------------------------------------------------------------------
 for name in ["confirmed", "deceased"]:
@@ -170,18 +202,11 @@ for name in ["confirmed", "deceased"]:
     cum = per_county(cum, lambda s: s[::-1].cummin()[::-1])          # totals never go down
     daily = (cum - per_county(cum, lambda s: s.shift(1))).fillna(cum).clip(lower=0)
 
-    gap_values, gap_flags = np.array(daily, dtype=float), np.zeros(len(daily), dtype=bool)
-    for a, b in bounds:
-        gap_values[a:b], gap_flags[a:b] = spread_gaps(gap_values[a:b])
-    daily = pd.Series(gap_values, index=panel.index)
-    panel[f"{name}_gap_filled"] = gap_flags
+    daily, delayed, imputed, changed = fix_spells(daily, panel[f"new_{name}"], name)
+    panel[f"{name}_gap_filled"] = delayed
+    panel[f"{name}_imputed"] = imputed
     if name == "confirmed":
-        daily, out_spread, out_imputed = fix_outages(daily)
-        panel["confirmed_gap_filled"] |= out_spread
-        panel["confirmed_imputed"] = out_imputed
-    n_gaps = int((np.diff(gap_flags.astype(int), prepend=0) == 1).sum())
-    print(f"{name}: {n_gaps:,} catch-up reports spread over their reporting gaps "
-          f"({gap_flags.mean():.2%} of county-days)")
+        confirmed_changed = changed
 
     base = per_county(daily, lambda s: s.shift(1).rolling(14, min_periods=7).median())
     spike = (daily >= SPIKE_MIN) & (daily > SPIKE_MULT * base.clip(lower=1))
@@ -197,10 +222,11 @@ for name in ["confirmed", "deceased"]:
     print(f"{name}: {spike.sum():,} spike days spread over {SPREAD_DAYS} days")
 
 panel["cases_per_100k_7d"] = panel["new_confirmed_7d"] / pop * 1e5
-# days whose case count is reconstructed rather than reported: use as model input, but leave out of
-# the training loss and the evaluation (the 7-day window around them is affected too)
-panel["target_ok"] = ~per_county(panel["confirmed_imputed"].astype(float),
+# days whose case count was changed by the spell rule: model inputs, but left out of the training loss
+# and the evaluation (with the 6 days after, because the 7-day average still contains them)
+panel["target_ok"] = ~per_county(pd.Series(confirmed_changed.astype(float), index=panel.index),
                                  lambda s: s.rolling(7, min_periods=1).max()).astype(bool)
+print(f"target_ok: {(~panel['target_ok']).mean():.2%} of county-days excluded from the target")
 
 # ---- mobility -----------------------------------------------------------------------------
 MOB = [c for c in panel.columns if c.startswith("mobility_") and not c.endswith("_state")]
@@ -249,7 +275,7 @@ panel["stringency_index"] = per_county(panel["stringency_index_state"], lambda s
 # ---- save ---------------------------------------------------------------------------------
 keep_cols = (["location_key", "state_key", "date",
               "new_confirmed", "new_confirmed_clean", "new_confirmed_7d", "cases_per_100k_7d", "confirmed_spike",
-              "confirmed_gap_filled", "confirmed_imputed", "target_ok", "new_deceased_clean", "new_deceased_7d", "deceased_spike", "deceased_gap_filled"]
+              "confirmed_gap_filled", "confirmed_imputed", "target_ok", "new_deceased_clean", "new_deceased_7d", "deceased_spike", "deceased_gap_filled", "deceased_imputed"]
              + MOB + ["mobility_from_state"] + [c for c in WX if c in panel]
              + ["share_fully_vaccinated", "vax_from_state", "stringency_index"])
 panel[keep_cols].rename(columns={"new_confirmed": "new_confirmed_raw"}).to_parquet(OUT / "panel_clean.parquet", index=False)

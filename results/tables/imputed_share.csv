@@ -1,9 +1,10 @@
 ,pct_of_county_days
-confirmed_spike,0.34
-confirmed_gap_filled,0.76
-confirmed_imputed,2.54
+confirmed_spike,0.35
+confirmed_gap_filled,1.01
+confirmed_imputed,5.6
 deceased_spike,0.0
-deceased_gap_filled,0.3
+deceased_gap_filled,1.17
+deceased_imputed,10.17
 mobility_from_state,58.11
 vax_from_state,20.0
-excluded_from_target,2.93
+excluded_from_target,10.5
