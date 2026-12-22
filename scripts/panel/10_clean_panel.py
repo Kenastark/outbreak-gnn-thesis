@@ -8,7 +8,9 @@ Outputs data/processed/panel_clean.parquet   one row per county per day, model-r
 Cleaning rules
   Cases and deaths  rebuilt from the cumulative totals: missing days carry the last total forward,
                     totals never go down (a later correction lowers the earlier days), daily counts
-                    are the day-to-day difference. Backlog spikes (>= 100 and > 10x the previous
+                    are the day-to-day difference. Reporting gaps (7 to 90 zero days after the county's
+                    first case, ended by a report of at least one case per zero day) are filled by
+                    spreading that catch-up report over the gap. Backlog spikes (>= 100 and > 10x the previous
                     14-day median, which also catches weekly reporting) are spread evenly over the
                     7 days ending on the spike. A 7-day trailing average then removes the weekday
                     pattern. Target: cases per 100k (7-day average), fixed population.
@@ -35,6 +37,7 @@ INTERIM = PROJECT / "data" / "interim"
 OUT = PROJECT / "data" / "processed"
 
 SPIKE_MULT, SPIKE_MIN, SPREAD_DAYS = 10, 100, 7
+GAP_MIN_DAYS, GAP_MAX_DAYS = 7, 90         # reporting gaps: zero runs of 7 to 90 days
 VAX_START = pd.Timestamp("2020-12-14")      # first U.S. vaccinations
 MOBILITY_START = pd.Timestamp("2020-02-15")  # Google baseline period ends here
 
@@ -61,6 +64,25 @@ def spread_spikes(values, flags):
     return v
 
 
+def spread_gaps(values):
+    """A report that ends a run of zero days is a catch-up when the county already had cases before the
+    run, the run is at least GAP_MIN_DAYS long, and the report is at least one case per zero day. The
+    report is spread evenly over the zero days and the report day (totals are kept). Zeros before a
+    county's first case, and short quiet spells ended by a small report, are left as real zeros."""
+    v, filled = values.copy(), np.zeros(len(values), dtype=bool)
+    seen_case, run = False, 0
+    for t in range(len(v)):
+        if v[t] == 0:
+            run += seen_case
+            continue
+        if seen_case and run >= GAP_MIN_DAYS and v[t] >= run:
+            k = min(run, GAP_MAX_DAYS)
+            v[t - k:t + 1] = v[t] / (k + 1)
+            filled[t - k:t + 1] = True
+        seen_case, run = True, 0
+    return v, filled
+
+
 starts = np.flatnonzero(np.r_[True, key.to_numpy()[1:] != key.to_numpy()[:-1]])
 bounds = list(zip(starts, np.r_[starts[1:], len(panel)]))
 
@@ -82,6 +104,15 @@ for name in ["confirmed", "deceased"]:
     cum = per_county(panel[f"cumulative_{name}"], lambda s: s.ffill().fillna(0))
     cum = per_county(cum, lambda s: s[::-1].cummin()[::-1])          # totals never go down
     daily = (cum - per_county(cum, lambda s: s.shift(1))).fillna(cum).clip(lower=0)
+
+    gap_values, gap_flags = np.array(daily, dtype=float), np.zeros(len(daily), dtype=bool)
+    for a, b in bounds:
+        gap_values[a:b], gap_flags[a:b] = spread_gaps(gap_values[a:b])
+    daily = pd.Series(gap_values, index=panel.index)
+    panel[f"{name}_gap_filled"] = gap_flags
+    n_gaps = int((np.diff(gap_flags.astype(int), prepend=0) == 1).sum())
+    print(f"{name}: {n_gaps:,} catch-up reports spread over their reporting gaps "
+          f"({gap_flags.mean():.2%} of county-days)")
 
     base = per_county(daily, lambda s: s.shift(1).rolling(14, min_periods=7).median())
     spike = (daily >= SPIKE_MIN) & (daily > SPIKE_MULT * base.clip(lower=1))
@@ -145,7 +176,7 @@ panel["stringency_index"] = per_county(panel["stringency_index_state"], lambda s
 # ---- save ---------------------------------------------------------------------------------
 keep_cols = (["location_key", "state_key", "date",
               "new_confirmed", "new_confirmed_clean", "new_confirmed_7d", "cases_per_100k_7d", "confirmed_spike",
-              "new_deceased_clean", "new_deceased_7d", "deceased_spike"]
+              "confirmed_gap_filled", "new_deceased_clean", "new_deceased_7d", "deceased_spike", "deceased_gap_filled"]
              + MOB + ["mobility_from_state"] + [c for c in WX if c in panel]
              + ["share_fully_vaccinated", "vax_from_state", "stringency_index"])
 panel[keep_cols].rename(columns={"new_confirmed": "new_confirmed_raw"}).to_parquet(OUT / "panel_clean.parquet", index=False)
