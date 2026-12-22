@@ -7,8 +7,11 @@ Outputs data/processed/panel_clean.parquet   one row per county per day, model-r
 
 Cleaning rules
   Cases and deaths  rebuilt from the cumulative totals: missing days carry the last total forward,
-                    totals never go down (a later correction lowers the earlier days), daily counts
-                    are the day-to-day difference.
+                    daily counts are the day-to-day difference. A drop in the total (a correction,
+                    for example El Paso's -18,817 on 14 Jan 2022) is taken off the days before it in
+                    proportion to their counts, going back at least 7 days and far enough that no day
+                    loses more than a quarter of its count. Totals still match the corrected total,
+                    and no day with a report is turned into a zero.
                     Reporting spells: 7+ days in a row with no new cases reported, after the
                     county's first case. Expected cases in a spell = the state's daily rate (from
                     county-days outside spells and their 28-day aftermath; centred 7-day average; the
@@ -59,6 +62,8 @@ FACTOR_MIN, FACTOR_MAX = 0.25, 4
 CATCHUP_DAYS = 28               # late reports are looked for in the 28 days after a spell
 DELAYED_SHARE = 0.75            # 75%+ of the expected cases came back late: the spell was a delay
 MIN_REPORTING_SHARE = 0.10      # under 10% of a state's people reporting that day: use the national rate
+CORRECTION_MIN_DAYS = 7         # a drop in the total is taken off at least the 7 days before it
+CORRECTION_MAX_CUT = 0.25       # ... and enough days that none loses more than 25% of its count
 VAX_START = pd.Timestamp("2020-12-14")      # first U.S. vaccinations
 MOBILITY_START = pd.Timestamp("2020-02-15")  # Google baseline period ends here
 
@@ -85,10 +90,42 @@ def spread_spikes(values, flags):
     return v
 
 
+def spread_corrections(daily, raw_new, name):
+    """Take each drop in a county's total (a negative day) off the days before it, in proportion to their
+    counts: at least CORRECTION_MIN_DAYS days, and far enough back that no day loses more than
+    CORRECTION_MAX_CUT of its count. Earlier drops are handled first, so the days taken from are never negative."""
+    values = np.array(daily, dtype=float)
+    reach, removed = [], 0.0
+    for a, b in bounds:
+        v = values[a:b]                                       # a view: editing v edits values
+        for t in np.flatnonzero(v < 0):
+            need, v[t] = -v[t], 0.0
+            if t == 0:
+                continue
+            back = np.cumsum(v[t - 1::-1])                   # cases in the last 1, 2, 3, ... days before t
+            n = int(np.searchsorted(back, need / CORRECTION_MAX_CUT)) + 1
+            n = min(t, max(CORRECTION_MIN_DAYS, n))
+            have = back[n - 1]
+            if have > 0:
+                v[t - n:t] *= 1 - min(need / have, 1.0)
+                removed += min(need, have)
+                reach.append(n)
+    # what the old rule (totals never go down: a drop lowers the days just before it) did, for the record
+    cum = pd.Series(np.array(daily, dtype=float), index=panel.index).groupby(key).cumsum()
+    old_cum = per_county(cum, lambda s: s[::-1].cummin()[::-1])
+    old = (old_cum - per_county(old_cum, lambda s: s.shift(1))).fillna(old_cum)
+    reported = np.array(raw_new, dtype=float) > 0
+    zeroed = (old.to_numpy() == 0) & reported & (values > 0)
+    print(f"{name}: {len(reach):,} drops in the total ({removed:,.0f} cases) taken off the days before them "
+          f"(median {np.median(reach) if reach else 0:.0f} days back, 90th percentile {np.percentile(reach, 90) if reach else 0:.0f})")
+    print(f"{name}: the old rule would have turned {zeroed.sum():,} reported county-days into zeros "
+          f"({np.where(zeroed, values, 0).sum() / max(values.sum(), 1):.2%} of cases)")
+    return pd.Series(values, index=panel.index)
+
+
 def find_spells(daily, no_report):
     """(start, stop) of each run of SPELL_MIN_DAYS+ no-report days after the county's first case (stop exclusive).
-    A no-report day has a rebuilt count of 0 and no positive raw report, so zeros created by a correction
-    lowering earlier totals are not mistaken for a spell."""
+    A no-report day has a rebuilt count of 0 and no positive raw report."""
     spells, seen_case, start = [], False, None
     for t in range(len(daily)):
         if seen_case and no_report[t]:
@@ -199,8 +236,8 @@ pop_values = pop.to_numpy(dtype=float)
 # ---- cases and deaths ---------------------------------------------------------------------
 for name in ["confirmed", "deceased"]:
     cum = per_county(panel[f"cumulative_{name}"], lambda s: s.ffill().fillna(0))
-    cum = per_county(cum, lambda s: s[::-1].cummin()[::-1])          # totals never go down
-    daily = (cum - per_county(cum, lambda s: s.shift(1))).fillna(cum).clip(lower=0)
+    daily = (cum - per_county(cum, lambda s: s.shift(1))).fillna(cum)
+    daily = spread_corrections(daily, panel[f"new_{name}"], name)  # drops in the total: no negatives left
 
     daily, delayed, imputed, changed = fix_spells(daily, panel[f"new_{name}"], name)
     panel[f"{name}_gap_filled"] = delayed
